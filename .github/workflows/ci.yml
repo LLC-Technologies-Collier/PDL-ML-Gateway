@@ -1,0 +1,30 @@
+name: perl
+on:
+  push:
+    branches: ['**']
+    tags-ignore: ['*']
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  ci:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        perl-version: ['5.40']
+    steps:
+      - uses: actions/checkout@v4
+      - name: 'ci-dist: target-setup-perl'
+        uses: PDLPorters/devops/github-actions/ci-dist@master
+        with:
+          target-setup-perl: true
+          perl-version: ${{ matrix.perl-version }}
+      - name: 'ci-dist: target-all'
+        uses: PDLPorters/devops/github-actions/ci-dist@master
+        with:
+          target-setup-perl: false
+          target-install-dist-perl-deps: true
+          target-test: true
+          github-token: ${{ secrets.GITHUB_TOKEN }}

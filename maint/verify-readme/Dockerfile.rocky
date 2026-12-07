@@ -1,0 +1,13 @@
+FROM rockylinux:9
+RUN dnf install -y dnf-plugins-core epel-release \
+ && dnf config-manager --set-enabled crb \
+ && dnf install --enablerepo=epel -y perl perl-core perl-App-cpanminus perl-LWP-Protocol-https make \
+ && dnf clean all
+WORKDIR /src/PDL-ML-Gateway
+COPY PDL/PDL-ML-Gateway/ .
+RUN cpanm --installdeps . \
+ && perl Makefile.PL \
+ && make \
+ && make test \
+ && make install
+RUN perl -MPDL::ML::Gateway -e '1'

@@ -5,7 +5,6 @@ Makefile.PL
 MANIFEST
 MANIFEST.SKIP
 README.md
-t/00-load.t
 t/01-gateway.t
 lib/PDL/ML/Gateway/Router/Heuristic.pm
 lib/PDL/ML/Gateway/Cascade.pm

@@ -29,3 +29,19 @@ jobs:
           dist-perl-deps-configure: PDL
           target-test: true
           github-token: ${{ secrets.GITHUB_TOKEN }}
+
+  windows-ci:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: shogo82148/actions-setup-perl@v1
+        with:
+          perl-version: '5.40'
+          distribution: strawberry
+      - name: Build and test on Windows
+        shell: pwsh
+        run: |
+          cpanm --installdeps .
+          perl Makefile.PL
+          gmake
+          gmake test

@@ -8,4 +8,7 @@ README.md
 t/01-gateway.t
 lib/PDL/ML/Gateway/Router/Heuristic.pm
 lib/PDL/ML/Gateway/Cascade.pm
+lib/PDL/ML/Gateway/Client.pm
 t/02-routing-and-cascade.t
+t/03-client-providers.t
+xt/live-ollama.t

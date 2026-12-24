@@ -11,7 +11,7 @@ use HTTP::Tiny;
 use JSON::PP ();
 use List::Util qw(min);
 
-our $VERSION = '0.015';
+our $VERSION = '0.016';
 
 my @CACHE_KEY_FIELDS = qw(
   provider

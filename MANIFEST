@@ -12,3 +12,4 @@ lib/PDL/ML/Gateway/Client.pm
 t/02-routing-and-cascade.t
 t/03-client-providers.t
 xt/live-ollama.t
+t/04-client-retry-cache-json.t

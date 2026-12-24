@@ -1,6 +1,6 @@
 Revision history for PDL-ML-Gateway
 
-{{$NEXT}}
+0.015  2026-12-24
     - ci(windows): run windows-ci in cjacgoog/pdl-ml-ci-windows:5.42-pdl-base
     - ci(win32): use cached Strawberry Perl 5.42.3.2 PDL edition
     - feat: add PDL::ML::Gateway::Client with OpenAI/Ollama/Gemini support and local-to-cloud escalation

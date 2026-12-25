@@ -123,7 +123,7 @@ sub send_request {
   if ($self->{transport}) {
     $res = $self->{transport}->($method, $url, $headers, $body);
   } else {
-    my $http = HTTP::Tiny->new(timeout => $self->{timeout});
+    my $http = HTTP::Tiny->new(timeout => $self->{timeout}, verify_SSL => 1);
     $res = $http->request($method, $url, { headers => $headers, content => $body });
   }
   if (ref($res) eq 'HASH') {

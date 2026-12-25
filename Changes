@@ -1,6 +1,7 @@
 Revision history for PDL-ML-Gateway
 
 {{$NEXT}}
+    - Security: enable verify_SSL => 1 in HTTP::Tiny->new() for TLS verification.
 
 0.016  2026-12-24
     - feat(Client): add opt-in retry/backoff (Retry-After, jitter, sleep_cb, is_retryable)

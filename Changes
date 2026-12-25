@@ -1,6 +1,10 @@
 Revision history for PDL-ML-Gateway
 
 {{$NEXT}}
+    - Incompatible: the HTTP app now refuses requests unless api_keys is set (or allow_anonymous => 1).
+    - feat: add virtual models (add_virtual_model) that pick a real model by content, context size, and node health
+    - feat: add ctx_tokens to add_node, so requests skip nodes they would not fit on
+    - feat: merge the server features used in production: API keys, rate limits, streaming, health probes, daily cloud budget and escalation, /metrics, and Gemini API translation
     - Security: enable verify_SSL => 1 in HTTP::Tiny->new() for TLS verification.
 
 0.016  2026-12-24

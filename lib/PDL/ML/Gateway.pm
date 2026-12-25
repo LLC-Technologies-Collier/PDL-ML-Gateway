@@ -4,14 +4,40 @@ use 5.016;
 use strict;
 use warnings;
 use Carp qw(croak);
+use Digest::SHA qw(sha256_hex);
 use JSON::PP qw(encode_json decode_json);
+use List::Util qw(min);
+use PDL::ML::Gateway::GeminiAdapter;
 
 our $VERSION = '0.016';
 
 sub new {
   my ($class, %args) = @_;
+  my %keys;
+  if (ref($args{api_keys}) eq 'ARRAY') {
+    %keys = map { $_ => 1 } grep { defined && length } @{ $args{api_keys} };
+  } elsif (ref($args{api_keys}) eq 'HASH') {
+    %keys = %{ $args{api_keys} };
+  }
   return bless {
-    nodes => $args{nodes} || [],
+    nodes                         => $args{nodes}                         || [],
+    api_keys                      => \%keys,
+    allow_anonymous               => $args{allow_anonymous}               ? 1 : 0,
+    backend_key                   => $args{backend_key},
+    rate_limit_rpm                => $args{rate_limit_rpm}                || 0,
+    daily_budget_usd              => $args{daily_budget_usd},
+    budget_models                 => $args{budget_models}                 || { cloud => 1 },
+    price_per_1m_input_usd        => $args{price_per_1m_input_usd}        // 0.15,
+    price_per_1m_output_usd       => $args{price_per_1m_output_usd}       // 0.60,
+    escalation_model              => $args{escalation_model},
+    escalation_char_threshold     => $args{escalation_char_threshold}     || 0,
+    escalate_on_local_unavailable => $args{escalate_on_local_unavailable} ? 1 : 0,
+    _rate_buckets                 => {},
+    _spend_date                   => '',
+    _spend_usd                    => 0,
+    _req_counts                   => {},
+    virtual_models                => {},
+    gemini_adapter                => PDL::ML::Gateway::GeminiAdapter->new,
   }, $class;
 }
 
@@ -30,10 +56,220 @@ sub add_node {
 
 sub nodes { @{ $_[0]->{nodes} } }
 
+my %VIRTUAL_DEFAULTS = (
+  routes           => {},
+  router           => undef,
+  light_max_tokens => 2000,
+  reply_tokens     => 4096,
+  chars_per_token  => 3,
+  sticky_ttl       => 3600,
+);
+my $MAX_STICKY = 1000;
+
+sub add_virtual_model {
+  my ($self, %vm) = @_;
+  croak 'virtual model name and default required'
+    unless length($vm{name} // '') && length($vm{default} // '');
+  my @unknown = grep { $_ ne 'name' && $_ ne 'default' && !exists $VIRTUAL_DEFAULTS{$_} } sort keys %vm;
+  croak 'unknown virtual model option: ' . join(', ', @unknown) if @unknown;
+  %vm = (%VIRTUAL_DEFAULTS, %vm);
+  croak 'chars_per_token must be positive' unless $vm{chars_per_token} > 0;
+  croak 'routes must be a hash reference'  unless ref($vm{routes}) eq 'HASH';
+  $vm{router} //= do {
+    require PDL::ML::Gateway::Router::Heuristic;
+    PDL::ML::Gateway::Router::Heuristic->new;
+  };
+  $vm{routes}  = { %{ $vm{routes} } };
+  $vm{_sticky} = {};
+  $self->{virtual_models}{ $vm{name} } = \%vm;
+  return \%vm;
+}
+
+# Text of each user message, oldest first, for OpenAI or Gemini request bodies.
+sub _user_texts {
+  my ($body) = @_;
+  my @out;
+  for my $list ($body->{messages}, $body->{contents}) {
+    next unless ref($list) eq 'ARRAY';
+    for my $m (@$list) {
+      next unless ref($m) eq 'HASH' && lc($m->{role} // 'user') eq 'user';
+      my $c = $m->{content} // $m->{parts};
+      my $text = ref($c) eq 'ARRAY'
+        ? join("\n", map { $_->{text} } grep { ref($_) eq 'HASH' && defined $_->{text} } @$c)
+        : $c;
+      push @out, $text if defined $text && !ref($text) && length($text);
+    }
+  }
+  push @out, $body->{prompt} if defined $body->{prompt} && !ref($body->{prompt});
+  return @out;
+}
+
+# Rough size of everything the model must read. Unlike estimate_prompt_chars,
+# this counts tool definitions, which are often most of an agent's prompt.
+sub estimate_request_tokens {
+  my ($self, $body, $chars_per_token) = @_;
+  return 0 unless ref($body) eq 'HASH';
+  my %read = map { $_ => $body->{$_} }
+    grep { defined $body->{$_} } qw(messages prompt tools contents systemInstruction);
+  return 0 unless %read;
+  return int(length(encode_json(\%read)) / ($chars_per_token || $VIRTUAL_DEFAULTS{chars_per_token})) + 1;
+}
+
+sub _remember_route {
+  my ($vm, $key, $entry) = @_;
+  my $sticky = $vm->{_sticky};
+  $sticky->{$key} = $entry;
+  return if keys(%$sticky) <= $MAX_STICKY;
+  my @oldest = sort { $sticky->{$a}{time} <=> $sticky->{$b}{time} } keys %$sticky;
+  delete @{$sticky}{ @oldest[0 .. int($MAX_STICKY / 2)] };
+  return;
+}
+
+# Pick a real model for a request to a virtual one. Returns an empty list when
+# the model is not virtual, else (model, reason, context tokens needed).
+sub resolve_virtual_model {
+  my ($self, %req) = @_;
+  my $vm = $self->{virtual_models}{ $req{model} // '' } or return;
+  my $body   = ref($req{body}) eq 'HASH' ? $req{body} : {};
+  my $now    = $req{now} // time();
+  my $tools  = ref($body->{tools}) eq 'ARRAY' && @{ $body->{tools} } ? 1 : 0;
+  my $prompt = $self->estimate_request_tokens($body, $vm->{chars_per_token});
+  my $reply  = $body->{max_tokens} // $body->{max_completion_tokens} // $vm->{reply_tokens};
+  $reply     = $vm->{reply_tokens} unless !ref($reply) && $reply =~ /^[0-9]+$/;
+  my $need   = $prompt + min($reply, $vm->{reply_tokens});
+  my @texts  = _user_texts($body);
+
+  my ($route, $why) = $vm->{router}->route($texts[-1]);
+  my $specific = $why ne 'default' && defined $vm->{routes}{$route} ? 1 : 0;
+  my $want     = $vm->{routes}{$route} // $vm->{default};
+  if (!$specific && !$tools && defined $vm->{routes}{light} && $prompt <= $vm->{light_max_tokens}) {
+    ($want, $why) = ($vm->{routes}{light}, 'light');
+  }
+
+  # Keep a conversation on one model so the backend can reuse its prompt cache.
+  # It may move once, from a default choice to a specific one.
+  my $key;
+  if ($vm->{sticky_ttl} && @texts) {
+    my $id = encode_json([ $req{token} // '', $tools, $texts[0] ]);
+    $key = sha256_hex($id);
+    my $prev = $vm->{_sticky}{$key};
+    if ($prev && $now - $prev->{time} < $vm->{sticky_ttl} && ($prev->{specific} || !$specific)) {
+      ($want, $why, $specific) = ($prev->{model}, 'sticky', $prev->{specific});
+    }
+  }
+
+  my %seen;
+  my @order = grep { !$seen{$_}++ } $want, $vm->{default}, map { $vm->{routes}{$_} } sort keys %{ $vm->{routes} };
+  my ($model) = grep { $self->select_node(model => $_, min_ctx => $need) } @order;
+  if (!defined $model) {
+    # Nothing fits. Let the default backend answer, or report its own error.
+    return ($vm->{default}, 'no_fit', undef);
+  }
+  $why = "fallback:$why" if $model ne $want;
+  _remember_route($vm, $key, { model => $model, specific => $specific, time => $now }) if defined $key;
+  return ($model, $why, $need);
+}
+
+sub _const_time_eq {
+  my ($a, $b) = @_;
+  return 0 unless defined $a && defined $b;
+  return 0 if length($a) != length($b);
+  my $diff = 0;
+  for my $i (0 .. length($a) - 1) {
+    $diff |= ord(substr($a, $i, 1)) ^ ord(substr($b, $i, 1));
+  }
+  return $diff == 0 ? 1 : 0;
+}
+
+sub authenticate {
+  my ($self, $auth_header, $goog_key_header) = @_;
+  my @valid = keys %{ $self->{api_keys} };
+  if (!@valid) {
+    return $self->{allow_anonymous} ? (1, 'anonymous') : (0, undef);
+  }
+  my $token;
+  if (defined $auth_header && $auth_header =~ /^\s*Bearer\s+(\S+)\s*$/i) {
+    $token = $1;
+  } elsif (defined $goog_key_header && length($goog_key_header)) {
+    $token = $goog_key_header;
+  } else {
+    return (0, undef);
+  }
+  for my $k (@valid) {
+    return (1, $k) if _const_time_eq($token, $k);
+  }
+  return (0, undef);
+}
+
+sub check_rate_limit {
+  my ($self, $token, $now) = @_;
+  my $rpm = $self->{rate_limit_rpm} || 0;
+  return 1 if $rpm <= 0;
+  $now //= time();
+  $token //= 'anonymous';
+  my $bucket = $self->{_rate_buckets}{$token} ||= [];
+  @$bucket = grep { ($now - $_) < 60 } @$bucket;
+  return 0 if @$bucket >= $rpm;
+  push @$bucket, $now;
+  return 1;
+}
+
+sub _today_utc {
+  my ($now) = @_;
+  my @t = gmtime($now // time());
+  return sprintf('%04d-%02d-%02d', $t[5] + 1900, $t[4] + 1, $t[3]);
+}
+
+sub record_spend {
+  my ($self, $usd, $now) = @_;
+  my $day = _today_utc($now);
+  if ($self->{_spend_date} ne $day) {
+    $self->{_spend_date} = $day;
+    $self->{_spend_usd}  = 0;
+  }
+  $self->{_spend_usd} += ($usd || 0);
+  return $self->{_spend_usd};
+}
+
+sub estimate_cost_usd {
+  my ($self, $usage, $node, $fallback_chars) = @_;
+  my $in_price  = (ref($node) eq 'HASH' && defined $node->{price_per_1m_input_usd})
+    ? $node->{price_per_1m_input_usd}
+    : $self->{price_per_1m_input_usd};
+  my $out_price = (ref($node) eq 'HASH' && defined $node->{price_per_1m_output_usd})
+    ? $node->{price_per_1m_output_usd}
+    : $self->{price_per_1m_output_usd};
+
+  my ($in_tok, $out_tok) = (0, 0);
+  if (ref($usage) eq 'HASH' && (defined $usage->{prompt_tokens} || defined $usage->{completion_tokens})) {
+    $in_tok  = $usage->{prompt_tokens}     // 0;
+    $out_tok = $usage->{completion_tokens} // 0;
+  } elsif ($fallback_chars) {
+    $in_tok = int($fallback_chars / 4) + 1;
+  }
+  return ($in_tok * $in_price + $out_tok * $out_price) / 1_000_000;
+}
+
+sub check_budget {
+  my ($self, $model, $now) = @_;
+  return 1 unless defined $self->{daily_budget_usd};
+  return 1 unless defined $model && $self->{budget_models}{$model};
+  my $day = _today_utc($now);
+  if ($self->{_spend_date} ne $day) {
+    $self->{_spend_date} = $day;
+    $self->{_spend_usd}  = 0;
+  }
+  return $self->{_spend_usd} < $self->{daily_budget_usd} ? 1 : 0;
+}
+
 sub list_models {
   my ($self) = @_;
   my %seen;
   my @out;
+  for my $name (sort keys %{ $self->{virtual_models} }) {
+    $seen{$name}++;
+    push @out, { id => $name, object => 'model', owned_by => 'virtual' };
+  }
   for my $n (@{ $self->{nodes} }) {
     next unless $n->{healthy};
     for my $m (@{ $n->{models} }) {
@@ -46,13 +282,15 @@ sub list_models {
 
 sub select_nodes {
   my ($self, %req) = @_;
-  my $model = $req{model} // '';
-  my $dtype = $req{dtype};
+  my $model   = $req{model} // '';
+  my $dtype   = $req{dtype};
+  my $min_ctx = $req{min_ctx} || 0;
 
   my @cands = grep {
     $_->{healthy}
       && ( !length($model) || !@{ $_->{models} } || grep { $_ eq $model } @{ $_->{models} } )
       && ( !$dtype         || grep { $_ eq $dtype } @{ $_->{dtypes} } )
+      && ( !$_->{ctx_tokens} || $_->{ctx_tokens} >= $min_ctx )
   } @{ $self->{nodes} };
 
   @cands = sort {
@@ -68,43 +306,470 @@ sub select_node {
   return $cands[0];
 }
 
-sub build_mojo_app {
+sub estimate_prompt_chars {
+  my ($self, $body) = @_;
+  return 0 unless ref($body) eq 'HASH';
+  my $chars = 0;
+  if (ref($body->{messages}) eq 'ARRAY') {
+    for my $m (@{ $body->{messages} }) {
+      next unless ref($m) eq 'HASH' && defined $m->{content};
+      if (!ref($m->{content})) {
+        $chars += length($m->{content});
+      } elsif (ref($m->{content}) eq 'ARRAY') {
+        for my $p (@{ $m->{content} }) {
+          $chars += length($p->{text}) if ref($p) eq 'HASH' && defined $p->{text};
+        }
+      }
+    }
+  }
+  if (defined $body->{prompt} && !ref($body->{prompt})) {
+    $chars += length($body->{prompt});
+  }
+  if (ref($body->{contents}) eq 'ARRAY') {
+    for my $c (@{ $body->{contents} }) {
+      next unless ref($c) eq 'HASH' && ref($c->{parts}) eq 'ARRAY';
+      for my $p (@{ $c->{parts} }) {
+        $chars += length($p->{text}) if ref($p) eq 'HASH' && defined $p->{text};
+      }
+    }
+  }
+  return $chars;
+}
+
+sub resolve_route {
+  my ($self, %req) = @_;
+  my $model       = $req{model} // '';
+  my $dtype       = $req{dtype};
+  my $body        = $req{body};
+  my $now         = $req{now};
+  my $no_escalate = $req{no_escalate} ? 1 : 0;
+  my $esc         = $self->{escalation_model};
+
+  if (!$no_escalate && defined $esc && length($esc) && $model ne $esc && $self->{escalation_char_threshold} > 0) {
+    if ($self->estimate_prompt_chars($body) > $self->{escalation_char_threshold}) {
+      if ($self->check_budget($esc, $now)) {
+        my $cloud = $self->select_node(model => $esc);
+        return ($cloud, 1, 'context_threshold') if $cloud;
+      }
+    }
+  }
+
+  my $local = $self->select_node(model => $model, dtype => $dtype, min_ctx => $req{min_ctx});
+  return ($local, 0, 'local') if $local;
+
+  if (!$no_escalate && $self->{escalate_on_local_unavailable} && defined $esc && length($esc) && $model ne $esc) {
+    if ($self->check_budget($esc, $now)) {
+      my $cloud = $self->select_node(model => $esc);
+      return ($cloud, 1, 'local_unavailable') if $cloud;
+    }
+  }
+
+  return (undef, 0, 'unavailable');
+}
+
+sub _backend_headers {
+  my ($self, $node) = @_;
+  my $key = defined $node->{api_key} ? $node->{api_key} : $self->{backend_key};
+  return {} unless defined $key && length($key);
+  my $hdr_name = $node->{auth_header} // 'Authorization';
+  return $hdr_name eq 'Authorization'
+    ? { Authorization => "Bearer $key" }
+    : { $hdr_name => $key };
+}
+
+sub probe_health_all {
+  my ($self, $ua) = @_;
+  for my $node (@{ $self->{nodes} }) {
+    next if $node->{skip_health_probe};
+    my $url = $node->{url} . ($node->{health_path} // '/health');
+    my $hdr = $self->_backend_headers($node);
+    $ua->get_p($url => $hdr)->then(sub {
+      my ($tx) = @_;
+      $node->{healthy} = ($tx->result->code && $tx->result->code >= 200 && $tx->result->code < 300) ? 1 : 0;
+    })->catch(sub {
+      $node->{healthy} = 0;
+    });
+  }
+}
+
+sub _maybe_record_spend {
+  my ($self, $model, $node, $usage, $fallback_chars) = @_;
+  return unless defined $model && $self->{budget_models}{$model};
+  my $usd = $self->estimate_cost_usd($usage, $node, $fallback_chars);
+  $self->record_spend($usd) if $usd > 0;
+}
+
+sub _record_request_metric {
+  my ($self, %m) = @_;
+  my $model = $m{model}     // 'unknown';
+  my $node  = $m{node}      // 'none';
+  my $st    = $m{status}    // 200;
+  my $esc   = $m{escalated} // 'none';
+  my $key   = join('|', $model, $node, $st, $esc);
+  $self->{_req_counts}{$key}++;
+}
+
+sub prometheus_metrics {
   my ($self) = @_;
+  my $healthy = scalar grep { $_->{healthy} } $self->nodes;
+  my $total   = scalar($self->nodes);
+  my $spend   = $self->{_spend_usd} || 0;
+  my @lines = (
+    '# HELP pdl_ml_gateway_healthy_nodes Number of healthy inference backend nodes',
+    '# TYPE pdl_ml_gateway_healthy_nodes gauge',
+    "pdl_ml_gateway_healthy_nodes $healthy",
+    '# HELP pdl_ml_gateway_total_nodes Total configured inference backend nodes',
+    '# TYPE pdl_ml_gateway_total_nodes gauge',
+    "pdl_ml_gateway_total_nodes $total",
+    '# HELP pdl_ml_gateway_daily_spend_usd Estimated cloud spend recorded today in USD',
+    '# TYPE pdl_ml_gateway_daily_spend_usd gauge',
+    sprintf('pdl_ml_gateway_daily_spend_usd %.6f', $spend),
+    '# HELP pdl_ml_gateway_requests_total Total routed inference requests',
+    '# TYPE pdl_ml_gateway_requests_total counter',
+  );
+  for my $k (sort keys %{ $self->{_req_counts} }) {
+    my ($model, $node, $st, $esc) = split /\|/, $k, 4;
+    for ($model, $node, $st, $esc) { s/["\\\n]/_/g }
+    push @lines, qq{pdl_ml_gateway_requests_total{model="$model",node="$node",status="$st",escalated="$esc"} $self->{_req_counts}{$k}};
+  }
+  return join("\n", @lines) . "\n";
+}
+
+sub trim_messages_for_retry {
+  my ($self, $req, $keep_tail) = @_;
+  $keep_tail //= 8;
+  return undef unless ref($req) eq 'HASH' && ref($req->{messages}) eq 'ARRAY';
+  my @msgs = @{ $req->{messages} };
+  return undef if @msgs <= $keep_tail + 1;
+  my @head;
+  push @head, shift @msgs if @msgs && ref($msgs[0]) eq 'HASH' && ($msgs[0]{role} // '') eq 'system';
+  my @tail = @msgs > $keep_tail ? @msgs[-$keep_tail .. -1] : @msgs;
+  return { %$req, messages => [ @head, @tail ] };
+}
+
+sub build_mojo_app {
+  my ($self, %opts) = @_;
   require Mojolicious;
   my $app = Mojolicious->new;
+  $app->mode($opts{mode} // $ENV{MOJO_MODE} // 'production');
   my $r   = $app->routes;
   my $gw  = $self;
 
-  $r->get('/health' => sub {
+  if ($opts{health_interval} && $opts{health_interval} > 0) {
+    require Mojo::IOLoop;
+    Mojo::IOLoop->recurring($opts{health_interval} => sub {
+      $gw->probe_health_all($app->ua);
+    });
+  }
+
+  $r->get('/' => sub {
     my ($c) = @_;
-    $c->render(json => { status => 'ok', nodes => scalar($gw->nodes) });
+    $c->render(json => {
+      service   => 'PDL::ML::Gateway',
+      version   => $VERSION,
+      status    => 'ok',
+      endpoints => [
+        '/health',
+        '/v1/models',
+        '/v1/chat/completions',
+        '/v1/completions',
+        '/v1/embeddings',
+        '/v1beta/models/:model:generateContent',
+        '/v1beta/models/:model:streamGenerateContent',
+      ],
+    });
   });
 
-  $r->get('/v1/models' => sub {
+  $r->get('/health' => sub {
+    my ($c) = @_;
+    my $healthy = scalar grep { $_->{healthy} } $gw->nodes;
+    $c->render(json => { status => 'ok', nodes => scalar($gw->nodes), healthy_nodes => $healthy });
+  });
+
+  $r->get('/metrics' => sub {
+    my ($c) = @_;
+    $c->res->headers->content_type('text/plain; version=0.0.4; charset=utf-8');
+    $c->render(text => $gw->prometheus_metrics);
+  });
+
+  my $auth = $r->under('/' => sub {
+    my ($c) = @_;
+    my ($ok, $tok) = $gw->authenticate(
+      $c->req->headers->authorization,
+      $c->req->headers->header('x-goog-api-key'),
+    );
+    unless ($ok) {
+      $c->render(status => 401, json => { error => { message => 'Unauthorized' } });
+      return undef;
+    }
+    unless ($gw->check_rate_limit($tok)) {
+      $c->res->headers->header('Retry-After' => 3);
+      $c->render(status => 429, json => { error => { message => 'Rate limit exceeded' } });
+      return undef;
+    }
+    $c->stash(auth_token => $tok);
+    return 1;
+  });
+
+  $auth->get('/v1/models' => sub {
     my ($c) = @_;
     $c->render(json => $gw->list_models);
   });
 
   for my $ep ('/v1/chat/completions', '/v1/completions', '/v1/embeddings') {
-    $r->post($ep => sub {
+    $auth->post($ep => sub {
       my ($c) = @_;
-      my $body  = $c->req->json || {};
-      my $node  = $gw->select_node(model => $body->{model}, dtype => $body->{dtype});
-      return $c->render(status => 503, json => { error => { message => "No healthy backend for model '$body->{model}'" } })
+      my $body        = $c->req->json || {};
+      my $model       = $body->{model};
+      my $no_escalate = $c->req->headers->header('X-PDL-ML-No-Escalate') ? 1 : 0;
+
+      my ($routed, $why, $min_ctx) = $ep eq '/v1/embeddings' ? () : $gw->resolve_virtual_model(
+        model => $model, body => $body, token => $c->stash('auth_token'));
+      if (defined $routed) {
+        $c->app->log->info("virtual model=$model routed=$routed reason=$why");
+        $c->res->headers->header('X-PDL-ML-Routed-Model' => $routed);
+        $c->res->headers->header('X-PDL-ML-Route-Reason' => $why);
+        $model = $routed;
+        $body  = { %$body, model => $routed };
+      }
+
+      unless ($gw->check_budget($model)) {
+        $c->res->headers->header('Retry-After' => 60);
+        return $c->render(status => 429, json => { error => { message => "Daily budget exceeded for model '$model'" } });
+      }
+      my ($node, $escalated, $reason) = $gw->resolve_route(
+        model       => $model,
+        dtype       => $body->{dtype},
+        body        => $body,
+        min_ctx     => $min_ctx,
+        no_escalate => $no_escalate,
+      );
+      return $c->render(status => 503, json => { error => { message => "No healthy backend for model '$model'" } })
         unless $node;
 
+      my $eff_model = $escalated ? $gw->{escalation_model} : $model;
+      if ($escalated) {
+        $body = { %$body, model => $eff_model };
+        $c->res->headers->header('X-PDL-ML-Escalated' => $reason);
+      }
+
+      my $prompt_chars = $gw->estimate_prompt_chars($body);
+      $c->app->log->info(sprintf('route ep=%s model=%s node=%s escalated=%s prompt_chars=%d stream=%d',
+        $ep, ($eff_model // ''), $node->{name}, ($escalated ? $reason : 'none'), $prompt_chars, ($body->{stream} ? 1 : 0)));
+      $gw->_record_request_metric(model => $eff_model, node => $node->{name}, status => 200, escalated => ($escalated ? $reason : 'none'));
       $c->render_later;
       my $target = $node->{url} . $ep;
-      $c->ua->post_p($target => json => $body)->then(sub {
+      my $hdr    = $gw->_backend_headers($node);
+
+      if ($body->{stream}) {
+        $c->inactivity_timeout(300);
+        my $tx = $c->ua->build_tx(POST => $target => $hdr => json => $body);
+        $tx->res->content->on(body => sub {
+          my ($content) = @_;
+          $content->unsubscribe('read')->on(read => sub {
+            my ($cnt, $bytes) = @_;
+            return unless $c->tx && defined $bytes && length $bytes;
+            unless ($c->stash('_sse_started')) {
+              $c->stash(_sse_started => 1);
+              $c->res->code($tx->res->code || 200);
+              $c->res->headers->content_type($tx->res->headers->content_type || 'text/event-stream');
+              $c->res->headers->header('Cache-Control' => 'no-cache');
+            }
+            $c->write_chunk($bytes);
+          });
+        });
+        $c->ua->start_p($tx)->then(sub {
+          $gw->_maybe_record_spend($eff_model, $node, undef, $prompt_chars);
+          eval { $c->write_chunk('') } if $c->tx;
+        })->catch(sub {
+          my ($err) = @_;
+          $c->app->log->error("Backend $node->{name} stream error: $err");
+          $node->{healthy} = 0 unless $node->{skip_health_probe} || "$err" =~ /Transaction already destroyed/;
+          return unless $c->tx;
+          eval {
+            $c->stash('_sse_started')
+              ? $c->finish
+              : $c->render(status => 502, json => { error => { message => 'Upstream backend error' } });
+          };
+        });
+        return;
+      }
+
+      $c->ua->post_p($target => $hdr => json => $body)->then(sub {
         my ($tx) = @_;
+        my $res_json = eval { decode_json($tx->result->body) };
+        $gw->_maybe_record_spend($eff_model, $node, (ref($res_json) eq 'HASH' ? $res_json->{usage} : undef), $prompt_chars);
         $c->res->headers->content_type($tx->result->headers->content_type || 'application/json');
         $c->render(status => $tx->result->code, data => $tx->result->body);
       })->catch(sub {
         my ($err) = @_;
-        $c->render(status => 502, json => { error => { message => "Backend $node->{name} error: $err" } });
+        $c->app->log->error("Backend $node->{name} error: $err");
+        $node->{healthy} = 0 unless $node->{skip_health_probe};
+        $c->render(status => 502, json => { error => { message => 'Upstream backend error' } });
       });
     });
   }
+
+  $auth->post('/v1beta/models/*model_action' => sub {
+    my ($c) = @_;
+    my $spec = $c->param('model_action') // '';
+    my ($model, $action) = split /:/, $spec, 2;
+    return $c->render(status => 404, json => { error => { message => "Unsupported Gemini action '$spec'" } })
+      unless defined $model && defined $action && ($action eq 'generateContent' || $action eq 'streamGenerateContent');
+
+    my $req_json = $c->req->json || {};
+    my ($routed, $why, $min_ctx) = $gw->resolve_virtual_model(
+      model => $model, body => $req_json, token => $c->stash('auth_token'));
+    if (defined $routed) {
+      $c->app->log->info("virtual model=$model routed=$routed reason=$why");
+      $c->res->headers->header('X-PDL-ML-Routed-Model' => $routed);
+      $c->res->headers->header('X-PDL-ML-Route-Reason' => $why);
+      $model = $routed;
+    }
+
+    unless ($gw->check_budget($model)) {
+      $c->res->headers->header('Retry-After' => 60);
+      return $c->render(status => 429, json => { error => { message => "Daily budget exceeded for model '$model'" } });
+    }
+    my $no_escalate = $c->req->headers->header('X-PDL-ML-No-Escalate') ? 1 : 0;
+    my ($node, $escalated, $reason) = $gw->resolve_route(
+      model       => $model,
+      body        => $req_json,
+      min_ctx     => $min_ctx,
+      no_escalate => $no_escalate,
+    );
+    return $c->render(status => 503, json => { error => { message => "No healthy backend for model '$model'" } })
+      unless $node;
+
+    my $eff_model = $escalated ? $gw->{escalation_model} : $model;
+    $c->res->headers->header('X-PDL-ML-Escalated' => $reason) if $escalated;
+
+    my $is_stream  = ($action eq 'streamGenerateContent') ? 1 : 0;
+    my $openai_req = $gw->{gemini_adapter}->gemini_to_openai_request($req_json, $eff_model, $is_stream);
+    my $prompt_chars = $gw->estimate_prompt_chars($req_json);
+    $c->app->log->info(sprintf('route ep=/v1beta/%s model=%s node=%s escalated=%s prompt_chars=%d stream=%d',
+      $action, ($eff_model // ''), $node->{name}, ($escalated ? $reason : 'none'), $prompt_chars, $is_stream));
+    $gw->_record_request_metric(model => $eff_model, node => $node->{name}, status => 200, escalated => ($escalated ? $reason : 'none'));
+
+    $c->render_later;
+    my $target = $node->{url} . '/v1/chat/completions';
+    my $hdr    = $gw->_backend_headers($node);
+
+    if ($is_stream) {
+      $c->inactivity_timeout(300);
+      my $run_stream;
+      $run_stream = sub {
+        my ($cur_node, $cur_req, $attempt) = @_;
+        my $cur_target = $cur_node->{url} . '/v1/chat/completions';
+        my $cur_hdr    = $gw->_backend_headers($cur_node);
+        my $buf        = '';
+        my %tc_acc;
+        my $tx = $c->ua->build_tx(POST => $cur_target => $cur_hdr => json => $cur_req);
+        $tx->res->content->on(body => sub {
+          my ($content) = @_;
+          my $code = $tx->res->code || 200;
+          if ($code == 400 && $attempt == 0) {
+            return; # let start_p finish reading the 400 error body so we can retry/escalate
+          }
+          $content->unsubscribe('read')->on(read => sub {
+            my ($cnt, $bytes) = @_;
+            return unless $c->tx && defined $bytes && length $bytes;
+            unless ($c->stash('_sse_started')) {
+              $c->stash(_sse_started => 1);
+              $c->res->code($code);
+              $c->res->headers->content_type('text/event-stream');
+              $c->res->headers->header('Cache-Control' => 'no-cache');
+            }
+            $buf .= $bytes;
+            while ($buf =~ s/^([^\n]*)\n//) {
+              my $line = $1;
+              $line =~ s/\r$//;
+              next unless $line =~ /^data:\s*(.+)$/;
+              my $payload = $1;
+              next if $payload eq '[DONE]';
+              my $chunk = eval { decode_json($payload) };
+              next unless ref($chunk) eq 'HASH';
+              my $choice = (ref($chunk->{choices}) eq 'ARRAY' && @{ $chunk->{choices} }) ? $chunk->{choices}[0] : {};
+              my $delta  = (ref($choice->{delta}) eq 'HASH') ? $choice->{delta} : {};
+              if (ref($delta->{tool_calls}) eq 'ARRAY') {
+                for my $tc (@{ $delta->{tool_calls} }) {
+                  next unless ref($tc) eq 'HASH';
+                  my $idx = $tc->{index} // 0;
+                  $tc_acc{$idx} ||= { id => '', type => 'function', function => { name => '', arguments => '' } };
+                  $tc_acc{$idx}{id} .= $tc->{id} if defined $tc->{id};
+                  if (ref($tc->{function}) eq 'HASH') {
+                    $tc_acc{$idx}{function}{name}      .= $tc->{function}{name}      if defined $tc->{function}{name};
+                    $tc_acc{$idx}{function}{arguments} .= $tc->{function}{arguments} if defined $tc->{function}{arguments};
+                  }
+                }
+                delete $delta->{tool_calls};
+              }
+              if (defined $choice->{finish_reason} && %tc_acc) {
+                $delta->{tool_calls} = [ map { $tc_acc{$_} } sort { $a <=> $b } keys %tc_acc ];
+                %tc_acc = ();
+              }
+              my $has_text = (defined $delta->{content} && length $delta->{content})
+                || (defined $delta->{reasoning_content} && length $delta->{reasoning_content})
+                || (ref($delta->{tool_calls}) eq 'ARRAY' && @{ $delta->{tool_calls} })
+                || defined $choice->{finish_reason};
+              next unless $has_text;
+              my $gem_chunk = $gw->{gemini_adapter}->openai_chunk_to_gemini_chunk($chunk);
+              $c->write_chunk('data: ' . encode_json($gem_chunk) . "\n\n");
+            }
+          });
+        });
+        $c->ua->start_p($tx)->then(sub {
+          my ($done_tx) = @_;
+          my $code = $done_tx->res->code || 200;
+          if ($code == 400 && $attempt == 0 && !$c->stash('_sse_started')) {
+            my $err_body = $done_tx->res->body // '';
+            if ($err_body =~ /exceeds the available context size/i) {
+              my $esc = $gw->{escalation_model};
+              if (!$no_escalate && defined $esc && length($esc) && $gw->check_budget($esc)) {
+                if (my $cloud = $gw->select_node(model => $esc)) {
+                  $c->res->headers->header('X-PDL-ML-Escalated' => 'context_overflow');
+                  $eff_model = $esc;
+                  return $run_stream->($cloud, { %$cur_req, model => $esc }, 1);
+                }
+              }
+              if (my $trimmed = $gw->trim_messages_for_retry($cur_req, 8)) {
+                $c->res->headers->header('X-PDL-ML-Context-Trimmed' => '1');
+                return $run_stream->($cur_node, $trimmed, 1);
+              }
+            }
+            return $c->render(status => 400, data => $err_body) if $c->tx;
+          }
+          $gw->_maybe_record_spend($eff_model, $cur_node, undef, $prompt_chars);
+          eval { $c->write_chunk('') } if $c->tx && $c->stash('_sse_started');
+        })->catch(sub {
+          my ($err) = @_;
+          $c->app->log->error("Backend $cur_node->{name} Gemini stream error: $err");
+          $cur_node->{healthy} = 0 unless $cur_node->{skip_health_probe} || "$err" =~ /Transaction already destroyed/;
+          return unless $c->tx;
+          eval {
+            $c->stash('_sse_started')
+              ? $c->write_chunk('')
+              : $c->render(status => 502, json => { error => { message => 'Upstream backend error' } });
+          };
+        });
+      };
+      $run_stream->($node, $openai_req, 0);
+      return;
+    }
+
+    $c->ua->post_p($target => $hdr => json => $openai_req)->then(sub {
+      my ($tx) = @_;
+      my $res_json = eval { decode_json($tx->result->body) } || {};
+      $gw->_maybe_record_spend($eff_model, $node, (ref($res_json) eq 'HASH' ? $res_json->{usage} : undef), $prompt_chars);
+      my $gem_res  = $gw->{gemini_adapter}->openai_to_gemini_response($res_json);
+      $c->render(status => $tx->result->code, json => $gem_res);
+    })->catch(sub {
+      my ($err) = @_;
+      $c->app->log->error("Backend $node->{name} Gemini error: $err");
+      $node->{healthy} = 0 unless $node->{skip_health_probe};
+      $c->render(status => 502, json => { error => { message => 'Upstream backend error' } });
+    });
+  });
 
   return $app;
 }
@@ -120,10 +785,82 @@ PDL::ML::Gateway - Mojolicious heterogeneous LLM proxy and capability-aware rout
 =head1 SYNOPSIS
 
     use PDL::ML::Gateway;
-    my $gw = PDL::ML::Gateway->new;
-    $gw->add_node(name => 'thor', url => 'http://thor:8000', models => ['gemma-27b'], dtypes => ['nvfp4'], priority => 1, free_vram_gb => 96);
-    $gw->add_node(name => 'orin-1', url => 'http://orin1:8000', models => ['gemma-9b'], dtypes => ['fp16'], priority => 2, free_vram_gb => 32);
-    my $app = $gw->build_mojo_app;
+    my $gw = PDL::ML::Gateway->new(
+      api_keys                  => ['secret-client-token'],
+      backend_key               => 'secret-backend-token',
+      rate_limit_rpm            => 120,
+      daily_budget_usd          => 5.00,
+      escalation_model          => 'cloud',
+      escalation_char_threshold => 200000,
+    );
+    $gw->add_node(name => 'big',   url => 'http://big:8000',   models => ['coder'], ctx_tokens => 131072);
+    $gw->add_node(name => 'mid',   url => 'http://mid:8000',   models => ['agent'], ctx_tokens => 16384);
+    $gw->add_node(name => 'small', url => 'http://small:8000', models => ['fast'],  ctx_tokens => 16384);
+    $gw->add_virtual_model(
+      name    => 'auto',
+      default => 'agent',
+      routes  => { code => 'coder', light => 'fast' },
+    );
+    my $app = $gw->build_mojo_app(health_interval => 15);
+
+=head1 DESCRIPTION
+
+An OpenAI-compatible (and Gemini-compatible) proxy in front of several
+inference servers. Clients must send one of C<api_keys>; with none configured
+every request is refused unless C<allow_anonymous> is set.
+
+=head1 VIRTUAL MODELS
+
+A virtual model is a name, such as C<auto>, that clients can request like any
+other. The gateway picks the real model for each request.
+
+=head2 add_virtual_model(%options)
+
+=over 4
+
+=item name, default
+
+Required. The name clients use, and the real model to use when nothing more
+specific applies.
+
+=item routes
+
+Maps route names to real models. The names C<code> and C<math> come from the
+default router, L<PDL::ML::Gateway::Router::Heuristic>. The name C<light> is
+used for small requests that have no tools and match no other route.
+
+=item router
+
+Any object with a C<route($text)> method returning a route name and a reason.
+It is given the latest user message. The reason C<default> means no match.
+
+=item light_max_tokens
+
+Largest prompt for the C<light> route. Default 2000.
+
+=item reply_tokens
+
+Context reserved for the reply. Default 4096, or C<max_tokens> if smaller.
+
+=item chars_per_token
+
+Used to estimate prompt size. Default 3, which tends to overestimate.
+
+=item sticky_ttl
+
+Seconds a conversation stays on its model, so the server can reuse its prompt
+cache. Default 3600; 0 turns this off. A conversation is recognised by its API
+key, its first user message, and whether it uses tools.
+
+=back
+
+A model is skipped when it has no healthy node or when the request would not
+fit in the node's C<ctx_tokens> (set with C<add_node>; omit it for no limit).
+The C<default> model is tried next, then the other routes. If nothing fits, the
+request goes to C<default> so the client sees that server's own error.
+
+Responses carry C<X-PDL-ML-Routed-Model> and C<X-PDL-ML-Route-Reason> headers.
+Virtual models do not apply to embeddings.
 
 =head1 COPYRIGHT AND LICENSE
 

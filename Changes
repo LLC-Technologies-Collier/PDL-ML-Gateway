@@ -1,6 +1,7 @@
 Revision history for PDL-ML-Gateway
 
 {{$NEXT}}
+    - feat: add weighted canary routing (weights, sticky_key, seed, resolve_virtual_model_ex), async shadow mirroring (shadow, max_shadow_inflight, shadow_dispatcher), and Prometheus canary/shadow counters.
     - Incompatible: the HTTP app now refuses requests unless api_keys is set (or allow_anonymous => 1).
     - feat: add virtual models (add_virtual_model) that pick a real model by content, context size, and node health
     - feat: add ctx_tokens to add_node, so requests skip nodes they would not fit on

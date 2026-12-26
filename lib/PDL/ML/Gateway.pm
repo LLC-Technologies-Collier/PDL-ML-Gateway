@@ -4,9 +4,10 @@ use 5.016;
 use strict;
 use warnings;
 use Carp qw(croak);
-use Digest::SHA qw(sha256_hex);
+use Digest::SHA qw(sha256 sha256_hex);
 use JSON::PP qw(encode_json decode_json);
 use List::Util qw(min);
+use Scalar::Util qw(looks_like_number);
 use PDL::ML::Gateway::GeminiAdapter;
 
 our $VERSION = '0.016';
@@ -19,6 +20,16 @@ sub new {
   } elsif (ref($args{api_keys}) eq 'HASH') {
     %keys = %{ $args{api_keys} };
   }
+  if (defined $args{shadow_dispatcher} && ref($args{shadow_dispatcher}) ne 'CODE') {
+    croak 'shadow_dispatcher must be a code reference';
+  }
+  my $max_shadow = defined $args{max_shadow_inflight} ? $args{max_shadow_inflight} : 16;
+  if (!looks_like_number($max_shadow) || $max_shadow < 0 || $max_shadow != int($max_shadow)) {
+    croak 'max_shadow_inflight must be a non-negative integer';
+  }
+  my $seed_raw = defined $args{seed} ? $args{seed} : (time() ^ $$);
+  my $prng_state = int($seed_raw) & 0xFFFFFFFF;
+  $prng_state = 0x6D2B79F5 if $prng_state == 0;
   return bless {
     nodes                         => $args{nodes}                         || [],
     api_keys                      => \%keys,
@@ -32,10 +43,17 @@ sub new {
     escalation_model              => $args{escalation_model},
     escalation_char_threshold     => $args{escalation_char_threshold}     || 0,
     escalate_on_local_unavailable => $args{escalate_on_local_unavailable} ? 1 : 0,
+    max_shadow_inflight           => $max_shadow,
+    shadow_dispatcher             => $args{shadow_dispatcher},
+    _prng_state                   => $prng_state,
     _rate_buckets                 => {},
     _spend_date                   => '',
     _spend_usd                    => 0,
     _req_counts                   => {},
+    _canary_requests              => 0,
+    _shadow_requests              => 0,
+    _shadow_dropped               => 0,
+    _shadow_inflight              => 0,
     virtual_models                => {},
     gemini_adapter                => PDL::ML::Gateway::GeminiAdapter->new,
   }, $class;
@@ -63,8 +81,42 @@ my %VIRTUAL_DEFAULTS = (
   reply_tokens     => 4096,
   chars_per_token  => 3,
   sticky_ttl       => 3600,
+  weights          => undef,
+  shadow           => undef,
 );
 my $MAX_STICKY = 1000;
+
+sub _is_finite_positive {
+  my ($v) = @_;
+  return 0 unless defined $v && !ref($v) && looks_like_number($v);
+  my $inf = 9**9**9;
+  return 0 if $v != $v || $v == $inf || $v == -$inf || $v <= 0;
+  return 1;
+}
+
+sub _next_rand_unit {
+  my ($self) = @_;
+  my $x = $self->{_prng_state};
+  $x ^= ($x << 13) & 0xFFFFFFFF;
+  $x ^= ($x >> 17) & 0xFFFFFFFF;
+  $x ^= ($x << 5)  & 0xFFFFFFFF;
+  $x &= 0xFFFFFFFF;
+  $self->{_prng_state} = $x;
+  return $x / 4294967296;
+}
+
+sub _pick_weighted {
+  my ($weights, $u, $candidates) = @_;
+  my $total = 0;
+  $total += $weights->{$_} for @$candidates;
+  my $target = $u * $total;
+  my $acc    = 0;
+  for my $m (@$candidates) {
+    $acc += $weights->{$m};
+    return $m if $target < $acc;
+  }
+  return $candidates->[-1];
+}
 
 sub add_virtual_model {
   my ($self, %vm) = @_;
@@ -75,6 +127,24 @@ sub add_virtual_model {
   %vm = (%VIRTUAL_DEFAULTS, %vm);
   croak 'chars_per_token must be positive' unless $vm{chars_per_token} > 0;
   croak 'routes must be a hash reference'  unless ref($vm{routes}) eq 'HASH';
+  if (defined $vm{weights}) {
+    croak 'weights must be a non-empty hash reference'
+      unless ref($vm{weights}) eq 'HASH' && keys %{ $vm{weights} };
+    my %w_copy = %{ $vm{weights} };
+    my $total  = 0;
+    for my $k (sort keys %w_copy) {
+      croak 'weight for model must be a finite positive number'
+        unless _is_finite_positive($w_copy{$k});
+      $total += $w_copy{$k};
+    }
+    croak 'total weight must be finite and positive'
+      unless _is_finite_positive($total);
+    $vm{weights} = \%w_copy;
+  }
+  if (defined $vm{shadow}) {
+    croak 'shadow must be a non-empty model name string'
+      unless !ref($vm{shadow}) && length($vm{shadow});
+  }
   $vm{router} //= do {
     require PDL::ML::Gateway::Router::Heuristic;
     PDL::ML::Gateway::Router::Heuristic->new;
@@ -125,11 +195,11 @@ sub _remember_route {
   return;
 }
 
-# Pick a real model for a request to a virtual one. Returns an empty list when
-# the model is not virtual, else (model, reason, context tokens needed).
-sub resolve_virtual_model {
+# Pick a real model for a request to a virtual one. Returns undef when the
+# model is not virtual, else { model, why, need, shadow }.
+sub resolve_virtual_model_ex {
   my ($self, %req) = @_;
-  my $vm = $self->{virtual_models}{ $req{model} // '' } or return;
+  my $vm = $self->{virtual_models}{ $req{model} // '' } or return undef;
   my $body   = ref($req{body}) eq 'HASH' ? $req{body} : {};
   my $now    = $req{now} // time();
   my $tools  = ref($body->{tools}) eq 'ARRAY' && @{ $body->{tools} } ? 1 : 0;
@@ -146,12 +216,62 @@ sub resolve_virtual_model {
     ($want, $why) = ($vm->{routes}{light}, 'light');
   }
 
+  my $explicit_sticky = (defined $req{sticky_key} && !ref($req{sticky_key}) && length($req{sticky_key}))
+    ? $req{sticky_key}
+    : undef;
+
+  my $key;
+  if ($vm->{sticky_ttl}) {
+    if (defined $explicit_sticky) {
+      $key = sha256_hex($explicit_sticky);
+    } elsif (@texts) {
+      my $id = encode_json([ $req{token} // '', $tools, $texts[0] ]);
+      $key = sha256_hex($id);
+    }
+  }
+
+  # Weighted canary selection applies when no explicit route rule matched.
+  if (defined $vm->{weights} && !$specific && $why ne 'light') {
+    my $prev;
+    if (defined $key) {
+      my $p = $vm->{_sticky}{$key};
+      $prev = $p if $p && $now - $p->{time} < $vm->{sticky_ttl};
+    }
+
+    if ($prev && $self->select_node(model => $prev->{model}, min_ctx => $need)) {
+      $self->{_canary_requests}++;
+      return { model => $prev->{model}, why => 'sticky', need => $need, shadow => $vm->{shadow} };
+    }
+
+    my $u = defined $explicit_sticky
+      ? unpack('N', sha256($explicit_sticky)) / 4294967296
+      : $self->_next_rand_unit;
+
+    my @all_weighted = sort keys %{ $vm->{weights} };
+    my $initial      = _pick_weighted($vm->{weights}, $u, \@all_weighted);
+    my @healthy      = grep { $self->select_node(model => $_, min_ctx => $need) } @all_weighted;
+
+    if (@healthy) {
+      my $model = _pick_weighted($vm->{weights}, $u, \@healthy);
+      my $w_why = $prev
+        ? 'fallback:sticky'
+        : ($model ne $initial ? 'fallback:canary' : 'canary');
+      $self->{_canary_requests}++;
+      _remember_route($vm, $key, { model => $model, specific => 0, time => $now }) if defined $key;
+      return { model => $model, why => $w_why, need => $need, shadow => $vm->{shadow} };
+    }
+
+    if ($self->select_node(model => $vm->{default}, min_ctx => $need)) {
+      my $w_why = $prev ? 'fallback:sticky' : 'fallback:canary';
+      _remember_route($vm, $key, { model => $vm->{default}, specific => 0, time => $now }) if defined $key;
+      return { model => $vm->{default}, why => $w_why, need => $need, shadow => $vm->{shadow} };
+    }
+    return { model => $vm->{default}, why => 'no_fit', need => undef, shadow => $vm->{shadow} };
+  }
+
   # Keep a conversation on one model so the backend can reuse its prompt cache.
   # It may move once, from a default choice to a specific one.
-  my $key;
-  if ($vm->{sticky_ttl} && @texts) {
-    my $id = encode_json([ $req{token} // '', $tools, $texts[0] ]);
-    $key = sha256_hex($id);
+  if (defined $key) {
     my $prev = $vm->{_sticky}{$key};
     if ($prev && $now - $prev->{time} < $vm->{sticky_ttl} && ($prev->{specific} || !$specific)) {
       ($want, $why, $specific) = ($prev->{model}, 'sticky', $prev->{specific});
@@ -163,11 +283,19 @@ sub resolve_virtual_model {
   my ($model) = grep { $self->select_node(model => $_, min_ctx => $need) } @order;
   if (!defined $model) {
     # Nothing fits. Let the default backend answer, or report its own error.
-    return ($vm->{default}, 'no_fit', undef);
+    return { model => $vm->{default}, why => 'no_fit', need => undef, shadow => $vm->{shadow} };
   }
   $why = "fallback:$why" if $model ne $want;
   _remember_route($vm, $key, { model => $model, specific => $specific, time => $now }) if defined $key;
-  return ($model, $why, $need);
+  return { model => $model, why => $why, need => $need, shadow => $vm->{shadow} };
+}
+
+# Pick a real model for a request to a virtual one. Returns an empty list when
+# the model is not virtual, else (model, reason, context tokens needed).
+sub resolve_virtual_model {
+  my ($self, %req) = @_;
+  my $res = $self->resolve_virtual_model_ex(%req) or return;
+  return ($res->{model}, $res->{why}, $res->{need});
 }
 
 sub _const_time_eq {
@@ -432,6 +560,16 @@ sub prometheus_metrics {
     for ($model, $node, $st, $esc) { s/["\\\n]/_/g }
     push @lines, qq{pdl_ml_gateway_requests_total{model="$model",node="$node",status="$st",escalated="$esc"} $self->{_req_counts}{$k}};
   }
+  push @lines,
+    '# HELP pdl_ml_gateway_canary_requests_total Total requests routed via weighted canary selection',
+    '# TYPE pdl_ml_gateway_canary_requests_total counter',
+    'pdl_ml_gateway_canary_requests_total ' . ($self->{_canary_requests} || 0),
+    '# HELP pdl_ml_gateway_shadow_requests_total Total async shadow requests dispatched',
+    '# TYPE pdl_ml_gateway_shadow_requests_total counter',
+    'pdl_ml_gateway_shadow_requests_total ' . ($self->{_shadow_requests} || 0),
+    '# HELP pdl_ml_gateway_shadow_dropped_total Total shadow requests dropped due to in-flight cap',
+    '# TYPE pdl_ml_gateway_shadow_dropped_total counter',
+    'pdl_ml_gateway_shadow_dropped_total ' . ($self->{_shadow_dropped} || 0);
   return join("\n", @lines) . "\n";
 }
 
@@ -450,10 +588,62 @@ sub trim_messages_for_retry {
 sub build_mojo_app {
   my ($self, %opts) = @_;
   require Mojolicious;
+  require Mojo::UserAgent;
   my $app = Mojolicious->new;
   $app->mode($opts{mode} // $ENV{MOJO_MODE} // 'production');
   my $r   = $app->routes;
   my $gw  = $self;
+
+  my $shadow_ua = Mojo::UserAgent->new;
+  $shadow_ua->request_timeout($opts{shadow_timeout} // 10);
+  $shadow_ua->connect_timeout($opts{shadow_connect_timeout} // 5);
+
+  my $dispatch_shadow = sub {
+    my ($shadow_model, $primary_model, $ep, $payload, $is_gemini) = @_;
+    return unless defined $shadow_model && length($shadow_model);
+    return if defined $primary_model && $shadow_model eq $primary_model;
+    if ($gw->{_shadow_inflight} >= $gw->{max_shadow_inflight}) {
+      $gw->{_shadow_dropped}++;
+      return;
+    }
+    my $copy = eval { decode_json(encode_json($payload)) };
+    return unless ref($copy) eq 'HASH';
+    if ($is_gemini) {
+      $copy = $gw->{gemini_adapter}->gemini_to_openai_request($copy, $shadow_model, 0);
+    } else {
+      $copy->{model} = $shadow_model;
+    }
+    if (defined $gw->{shadow_dispatcher}) {
+      $gw->{_shadow_inflight}++;
+      $gw->{_shadow_requests}++;
+      my $ret;
+      my $ok = eval { $ret = $gw->{shadow_dispatcher}->($shadow_model, $copy); 1 };
+      if (!$ok) {
+        $gw->{_shadow_inflight}--;
+        return;
+      }
+      if (ref($ret) && eval { $ret->can('finally') }) {
+        $ret->catch(sub {})->finally(sub { $gw->{_shadow_inflight}-- });
+      } else {
+        $gw->{_shadow_inflight}--;
+      }
+      return;
+    }
+    my $shadow_node = $gw->select_node(model => $shadow_model);
+    return unless $shadow_node;
+    $gw->{_shadow_inflight}++;
+    $gw->{_shadow_requests}++;
+    my $shadow_ep  = $is_gemini ? '/v1/chat/completions' : $ep;
+    my $shadow_url = $shadow_node->{url} . $shadow_ep;
+    my $shadow_hdr = $gw->_backend_headers($shadow_node);
+    my $p = eval { $shadow_ua->post_p($shadow_url => $shadow_hdr => json => $copy) };
+    if (!$p) {
+      $gw->{_shadow_inflight}--;
+      return;
+    }
+    $p->catch(sub {})->finally(sub { $gw->{_shadow_inflight}-- });
+    return;
+  };
 
   if ($opts{health_interval} && $opts{health_interval} > 0) {
     require Mojo::IOLoop;
@@ -523,8 +713,9 @@ sub build_mojo_app {
       my $model       = $body->{model};
       my $no_escalate = $c->req->headers->header('X-PDL-ML-No-Escalate') ? 1 : 0;
 
-      my ($routed, $why, $min_ctx) = $ep eq '/v1/embeddings' ? () : $gw->resolve_virtual_model(
+      my $v = $ep eq '/v1/embeddings' ? undef : $gw->resolve_virtual_model_ex(
         model => $model, body => $body, token => $c->stash('auth_token'));
+      my ($routed, $why, $min_ctx, $shadow) = $v ? @{$v}{qw(model why need shadow)} : ();
       if (defined $routed) {
         $c->app->log->info("virtual model=$model routed=$routed reason=$why");
         $c->res->headers->header('X-PDL-ML-Routed-Model' => $routed);
@@ -595,6 +786,8 @@ sub build_mojo_app {
         return;
       }
 
+      $dispatch_shadow->($shadow, $eff_model, $ep, $body, 0) if defined $shadow && !$body->{stream};
+
       $c->ua->post_p($target => $hdr => json => $body)->then(sub {
         my ($tx) = @_;
         my $res_json = eval { decode_json($tx->result->body) };
@@ -618,8 +811,9 @@ sub build_mojo_app {
       unless defined $model && defined $action && ($action eq 'generateContent' || $action eq 'streamGenerateContent');
 
     my $req_json = $c->req->json || {};
-    my ($routed, $why, $min_ctx) = $gw->resolve_virtual_model(
+    my $v = $gw->resolve_virtual_model_ex(
       model => $model, body => $req_json, token => $c->stash('auth_token'));
+    my ($routed, $why, $min_ctx, $shadow) = $v ? @{$v}{qw(model why need shadow)} : ();
     if (defined $routed) {
       $c->app->log->info("virtual model=$model routed=$routed reason=$why");
       $c->res->headers->header('X-PDL-ML-Routed-Model' => $routed);
@@ -757,6 +951,9 @@ sub build_mojo_app {
       return;
     }
 
+    $dispatch_shadow->($shadow, $eff_model, '/v1/chat/completions', $req_json, 1)
+      if defined $shadow && !$is_stream;
+
     $c->ua->post_p($target => $hdr => json => $openai_req)->then(sub {
       my ($tx) = @_;
       my $res_json = eval { decode_json($tx->result->body) } || {};
@@ -889,6 +1086,22 @@ Escalate prompts longer than this many characters. Default 0, never.
 =item escalate_on_local_unavailable
 
 Escalate when no node can serve the requested model. Off by default.
+
+=item seed
+
+Optional integer seed for the gateway's per-instance xorshift32 PRNG used for
+unkeyed weighted canary selection. Defaults to C<time() ^ $$>.
+
+=item max_shadow_inflight
+
+Maximum number of concurrent in-flight async shadow requests. Requests beyond
+this cap are dropped and counted in C<pdl_ml_gateway_shadow_dropped_total>.
+Default 16.
+
+=item shadow_dispatcher
+
+Optional code reference C<< sub { my ($shadow_model, $req) = @_; ... } >>
+invoked in place of HTTP shadow requests, intended for deterministic testing.
 
 =back
 
@@ -1024,6 +1237,18 @@ cache. Default 3600; 0 turns this off. A conversation is recognised by its API
 key, its first user message, and whether it uses tools. It can still move from
 a default choice to a specific route.
 
+=item weights
+
+Optional non-empty hash reference C<< { $model => $weight, ... } >> for
+weighted canary routing when no explicit C<routes> rule matches. All weights
+must be finite positive numbers and the total weight must be finite. Shallow
+copied on registration.
+
+=item shadow
+
+Optional model name string for asynchronous shadow traffic mirroring on
+non-streaming requests.
+
 =back
 
 =head2 resolve_virtual_model
@@ -1035,17 +1260,36 @@ Pick the real model for a request to a virtual one.
 =for usage
 
     my ($model, $reason, $min_ctx) = $gw->resolve_virtual_model(
-      model => 'auto', body => $body, token => $client_key);
+      model => 'auto', body => $body, token => $client_key,
+      sticky_key => $session_id);
 
 C<body> is a decoded OpenAI or Gemini request. C<token> separates the
-conversations of different clients. C<now> is the time in epoch seconds, the
-current time by default.
+conversations of different clients. C<sticky_key> optionally overrides the
+default conversation key and enables deterministic SHA-256 weighted canary
+selection even when the request has no user messages. C<now> is the time in
+epoch seconds, the current time by default.
 
 Returns an empty list if C<model> is not virtual. Otherwise C<$reason> is the
-router's reason, C<light>, or C<sticky>, with C<fallback:> in front if the
-first choice had no usable node. C<$min_ctx> is the estimated number of context
-tokens needed. If no model fits, the reason is C<no_fit>, the model is the
-default, and C<$min_ctx> is undefined.
+router's reason, C<light>, C<canary>, or C<sticky>, with C<fallback:> in front
+if the first choice had no usable node. C<$min_ctx> is the estimated number of
+context tokens needed. If no model fits, the reason is C<no_fit>, the model is
+the default, and C<$min_ctx> is undefined.
+
+=head2 resolve_virtual_model_ex
+
+=for ref
+
+Pick the real model and optional shadow target for a request to a virtual model.
+
+=for usage
+
+    my $res = $gw->resolve_virtual_model_ex(
+      model => 'auto', body => $body, token => $client_key,
+      sticky_key => $session_id);
+
+Accepts the same options as L</resolve_virtual_model>. Returns C<undef> if
+C<model> is not virtual, or a hash reference with keys C<model>, C<why>,
+C<need>, and C<shadow>.
 
 =head2 estimate_request_tokens
 

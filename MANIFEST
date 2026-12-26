@@ -16,4 +16,5 @@ t/04-client-retry-cache-json.t
 lib/PDL/ML/Gateway/GeminiAdapter.pm
 t/05-server-hardening.t
 t/06-virtual-model.t
+t/07-canary-shadow.t
 t/pdldoc.t

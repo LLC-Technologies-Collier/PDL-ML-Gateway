@@ -806,15 +806,186 @@ PDL::ML::Gateway - Mojolicious heterogeneous LLM proxy and capability-aware rout
 =head1 DESCRIPTION
 
 An OpenAI-compatible (and Gemini-compatible) proxy in front of several
-inference servers. Clients must send one of C<api_keys>; with none configured
-every request is refused unless C<allow_anonymous> is set.
+inference servers. Clients must send one of C<api_keys> to use the model
+endpoints; with none configured those requests are refused unless
+C<allow_anonymous> is set. The C</>, C</health>, and C</metrics> endpoints
+never need a key.
 
 =head1 VIRTUAL MODELS
 
 A virtual model is a name, such as C<auto>, that clients can request like any
-other. The gateway picks the real model for each request.
+other. The gateway picks the real model for each request. Define one with
+L</add_virtual_model>.
 
-=head2 add_virtual_model(%options)
+A model is skipped when it has no healthy node or when the request would not
+fit in the node's C<ctx_tokens> (set with C<add_node>; omit it for no limit).
+The C<default> model is tried next, then the other routes. If nothing fits, the
+request goes to C<default> so the client sees that server's own error.
+
+Responses carry C<X-PDL-ML-Routed-Model> and C<X-PDL-ML-Route-Reason> headers.
+Virtual models do not apply to embeddings.
+
+=head1 METHODS
+
+=head2 new
+
+=for ref
+
+Create a gateway.
+
+=for usage
+
+    my $gw = PDL::ML::Gateway->new(api_keys => ['secret'], %options);
+
+All options are optional:
+
+=over 4
+
+=item nodes
+
+Array reference of node hashes, used as they are. L</add_node> fills in
+defaults, so prefer it.
+
+=item api_keys
+
+Client keys: an array reference, or a hash reference whose keys are the API
+keys.
+
+=item allow_anonymous
+
+Accept every request when there are no C<api_keys>. Off by default. It has no
+effect if there are keys.
+
+=item backend_key
+
+Key sent to nodes that have no C<api_key> of their own.
+
+=item rate_limit_rpm
+
+Requests allowed per minute for each client key. Default 0, no limit.
+
+=item daily_budget_usd
+
+Spending limit per UTC day. No limit by default.
+
+=item budget_models
+
+Hash reference whose true entries name the models that count towards the
+budget. Default C<< { cloud => 1 } >>.
+
+=item price_per_1m_input_usd, price_per_1m_output_usd
+
+Prices in US dollars per million tokens. Defaults 0.15 and 0.60. A node can
+set its own.
+
+=item escalation_model
+
+Model to use when a request is escalated. See L</resolve_route>.
+
+=item escalation_char_threshold
+
+Escalate prompts longer than this many characters. Default 0, never.
+
+=item escalate_on_local_unavailable
+
+Escalate when no node can serve the requested model. Off by default.
+
+=back
+
+=head2 add_node
+
+=for ref
+
+Add an inference server.
+
+=for usage
+
+    my $node = $gw->add_node(name => 'big', url => 'http://big:8000',
+      models => ['coder'], ctx_tokens => 131072);
+
+Returns the node's hash reference, which the gateway also uses. Dies unless
+C<name> and C<url> are given. The other options are:
+
+=over 4
+
+=item models
+
+Array reference of model names. A node with an empty list, the default,
+accepts any model.
+
+=item dtypes
+
+Array reference of data type names. Empty by default. A request that names a
+dtype only goes to nodes that list it.
+
+=item priority
+
+Lower numbers are tried first. Default 10.
+
+=item free_vram_gb
+
+Orders nodes of equal priority, largest first.
+
+=item ctx_tokens
+
+Context size. No limit if it is not set.
+
+=item healthy
+
+Whether the node can be selected. Default 1.
+
+=item api_key, auth_header
+
+Key for this node, and the header that the proxy sends it in. The default
+header is C<Authorization>, with a C<Bearer> prefix. Other headers carry the
+key alone.
+
+=item health_path, skip_health_probe
+
+Path for L</probe_health_all>, C</health> by default. If C<skip_health_probe>
+is true, the node is not probed and failed requests do not mark it unhealthy.
+
+=item price_per_1m_input_usd, price_per_1m_output_usd
+
+Prices for this node, in place of the gateway's.
+
+=item provider, headers
+
+API type (default C<openai>) and extra request headers. Only
+L<PDL::ML::Gateway::Client> uses these. The proxy ignores them and always
+sends OpenAI requests.
+
+=back
+
+=head2 nodes
+
+=for ref
+
+List all nodes, healthy or not.
+
+=for usage
+
+    my @nodes = $gw->nodes;
+    my $count = $gw->nodes;
+
+Returns the hash references in the order they were added, or their number in
+scalar context.
+
+=head2 add_virtual_model
+
+=for ref
+
+Define a model name that the gateway maps to a real model for each request.
+
+=for usage
+
+    $gw->add_virtual_model(name => 'auto', default => 'agent',
+      routes => { code => 'coder', light => 'fast' });
+
+Returns the hash reference that holds the settings. Replaces any virtual model
+of the same name. Dies if C<name> or C<default> is missing, an option is
+unknown, C<routes> is not a hash reference, or C<chars_per_token> is not
+positive.
 
 =over 4
 
@@ -850,17 +1021,274 @@ Used to estimate prompt size. Default 3, which tends to overestimate.
 
 Seconds a conversation stays on its model, so the server can reuse its prompt
 cache. Default 3600; 0 turns this off. A conversation is recognised by its API
-key, its first user message, and whether it uses tools.
+key, its first user message, and whether it uses tools. It can still move from
+a default choice to a specific route.
 
 =back
 
-A model is skipped when it has no healthy node or when the request would not
-fit in the node's C<ctx_tokens> (set with C<add_node>; omit it for no limit).
-The C<default> model is tried next, then the other routes. If nothing fits, the
-request goes to C<default> so the client sees that server's own error.
+=head2 resolve_virtual_model
 
-Responses carry C<X-PDL-ML-Routed-Model> and C<X-PDL-ML-Route-Reason> headers.
-Virtual models do not apply to embeddings.
+=for ref
+
+Pick the real model for a request to a virtual one.
+
+=for usage
+
+    my ($model, $reason, $min_ctx) = $gw->resolve_virtual_model(
+      model => 'auto', body => $body, token => $client_key);
+
+C<body> is a decoded OpenAI or Gemini request. C<token> separates the
+conversations of different clients. C<now> is the time in epoch seconds, the
+current time by default.
+
+Returns an empty list if C<model> is not virtual. Otherwise C<$reason> is the
+router's reason, C<light>, or C<sticky>, with C<fallback:> in front if the
+first choice had no usable node. C<$min_ctx> is the estimated number of context
+tokens needed. If no model fits, the reason is C<no_fit>, the model is the
+default, and C<$min_ctx> is undefined.
+
+=head2 estimate_request_tokens
+
+=for ref
+
+Estimate the prompt tokens of a request, including its tool definitions.
+
+=for usage
+
+    my $tokens = $gw->estimate_request_tokens($body, $chars_per_token);
+
+Divides the length in bytes of the JSON for C<messages>, C<prompt>, C<tools>,
+C<contents>, and C<systemInstruction> by C<$chars_per_token>, 3 by default.
+Returns 0 if C<$body> is not a hash reference or has none of these.
+
+=head2 estimate_prompt_chars
+
+=for ref
+
+Count the characters of message text in a request.
+
+=for usage
+
+    my $chars = $gw->estimate_prompt_chars($body);
+
+Counts the text in C<messages>, C<prompt>, and Gemini C<contents>. Tool
+definitions, tool calls, and C<systemInstruction> are not counted. Returns 0 if
+C<$body> is not a hash reference.
+
+=head2 authenticate
+
+=for ref
+
+Check a client's API key.
+
+=for usage
+
+    my ($ok, $key) = $gw->authenticate($authorization, $x_goog_api_key);
+
+The arguments are the values of the two headers. A C<Bearer> token in the first
+is used if there is one, and otherwise the second. Returns C<(1, $key)> for a
+known key and C<(0, undef)> if not. With no C<api_keys>, returns
+C<(1, 'anonymous')> if C<allow_anonymous> is set.
+
+=head2 check_rate_limit
+
+=for ref
+
+Count a request against a client's rate limit.
+
+=for usage
+
+    my $ok = $gw->check_rate_limit($key, $now);
+
+Returns 1 and counts the request if the client has made fewer than
+C<rate_limit_rpm> requests in the last 60 seconds, and 0 if not. Always returns
+1 if there is no limit. C<$key> is C<anonymous> by default, and C<$now> is the
+current time in epoch seconds.
+
+=head2 check_budget
+
+=for ref
+
+Test whether a model may be used under the daily budget.
+
+=for usage
+
+    my $ok = $gw->check_budget($model, $now);
+
+Returns 0 if the model is in C<budget_models> and the spend for the UTC day has
+reached C<daily_budget_usd>, and otherwise 1. C<$now> is the current time in
+epoch seconds by default.
+
+=head2 record_spend
+
+=for ref
+
+Add to the day's spend.
+
+=for usage
+
+    my $total = $gw->record_spend($usd, $now);
+
+Returns the total in US dollars for the UTC day. The total restarts from 0 when
+the day changes. It is held in memory only.
+
+=head2 estimate_cost_usd
+
+=for ref
+
+Estimate the cost of a request in US dollars.
+
+=for usage
+
+    my $usd = $gw->estimate_cost_usd($usage, $node, $prompt_chars);
+
+C<$usage> is the C<usage> hash of an OpenAI response, with C<prompt_tokens> and
+C<completion_tokens>. Without it, the input is estimated as one token for every
+4 of C<$prompt_chars>, and the output counts as 0. Prices come from C<$node> if
+it has them, and otherwise from the gateway.
+
+=head2 list_models
+
+=for ref
+
+List the available models in the format of the OpenAI C</v1/models> endpoint.
+
+=for usage
+
+    my $list = $gw->list_models;
+    print "$_->{id}\n" for @{ $list->{data} };
+
+Virtual models come first, then the models named by healthy nodes, each once.
+C<owned_by> is C<virtual> or the name of the first such node. Nodes that name no
+models add nothing.
+
+=head2 select_nodes
+
+=for ref
+
+Find the healthy nodes that can serve a request, best first.
+
+=for usage
+
+    my @nodes = $gw->select_nodes(model => 'coder', min_ctx => 8000);
+
+C<model>, C<dtype>, and C<min_ctx> (in tokens) are all optional. Nodes are
+sorted by C<priority>, then by C<free_vram_gb>. Virtual model names are not
+resolved.
+
+=head2 select_node
+
+=for ref
+
+Find the best healthy node for a request.
+
+=for usage
+
+    my $node = $gw->select_node(model => 'coder');
+
+Takes the same options as L</select_nodes>. Returns C<undef> if there is no
+match.
+
+=head2 resolve_route
+
+=for ref
+
+Choose the node for a request, escalating if needed.
+
+=for usage
+
+    my ($node, $escalated, $reason) = $gw->resolve_route(
+      model => $model, body => $body);
+
+Also takes C<dtype>, C<min_ctx>, C<now>, and C<no_escalate>, which turns
+escalation off. The reasons are:
+
+=over 4
+
+=item context_threshold
+
+The prompt is longer than C<escalation_char_threshold>.
+
+=item local
+
+A node serves the requested model. C<$escalated> is 0.
+
+=item local_unavailable
+
+No node does, and C<escalate_on_local_unavailable> is set.
+
+=item unavailable
+
+There is no node. C<$node> is undefined.
+
+=back
+
+Escalation needs an C<escalation_model> with a healthy node and budget left. An
+escalated request must be sent with that model name.
+
+=head2 probe_health_all
+
+=for ref
+
+Start a health check of every node.
+
+=for usage
+
+    $gw->probe_health_all($ua);
+
+C<$ua> is a L<Mojo::UserAgent>. The requests are asynchronous: this returns at
+once, and each node's C<healthy> flag changes when its reply arrives. A 2xx
+status is healthy. Any other status or an error is not. Nodes with
+C<skip_health_probe> are left alone.
+
+=head2 prometheus_metrics
+
+=for ref
+
+Report node counts, spend, and request counts in Prometheus text format.
+
+=for usage
+
+    print $gw->prometheus_metrics;
+
+Requests are counted when they are sent to a node, always with status 200. The
+spend is the last recorded day's total.
+
+=head2 trim_messages_for_retry
+
+=for ref
+
+Copy a chat request with the older messages removed.
+
+=for usage
+
+    my $shorter = $gw->trim_messages_for_retry($request, $keep);
+
+Keeps the last C<$keep> messages, 8 by default, and a system message if it comes
+first. The original is not changed. Returns C<undef> if there is no
+C<messages> array or it has no more than C<$keep + 1> messages.
+
+=head2 build_mojo_app
+
+=for ref
+
+Build the L<Mojolicious> application that serves the proxy.
+
+=for usage
+
+    my $app = $gw->build_mojo_app(health_interval => 15);
+
+C<health_interval> is the number of seconds between calls to
+L</probe_health_all>. Without it there are no health checks, so a node that is
+marked unhealthy after a failed request stays that way. C<mode> is the
+Mojolicious mode: by default C<MOJO_MODE> from the environment, or
+C<production>.
+
+The application serves C</>, C</health>, C</metrics>, C</v1/models>,
+C</v1/chat/completions>, C</v1/completions>, C</v1/embeddings>, and the Gemini
+actions C<generateContent> and C<streamGenerateContent> under
+C</v1beta/models/>. A client can send the header C<X-PDL-ML-No-Escalate> to
+prevent escalation. Dies if Mojolicious is not installed.
 
 =head1 COPYRIGHT AND LICENSE
 

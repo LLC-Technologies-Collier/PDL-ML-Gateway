@@ -227,4 +227,81 @@ __END__
 
 PDL::ML::Gateway::GeminiAdapter - Translate Gemini generateContent API requests to and from OpenAI chat format
 
+=head1 DESCRIPTION
+
+L<PDL::ML::Gateway> uses this class to serve Gemini clients from
+OpenAI-compatible servers. The methods convert decoded JSON, as Perl data, and
+send nothing themselves.
+
+=head1 METHODS
+
+=head2 new
+
+=for ref
+
+Create an adapter.
+
+=for usage
+
+    my $adapter = PDL::ML::Gateway::GeminiAdapter->new;
+
+There are no options.
+
+=head2 gemini_to_openai_request
+
+=for ref
+
+Convert a Gemini C<generateContent> request to an OpenAI chat request.
+
+=for usage
+
+    my $request = $adapter->gemini_to_openai_request($gemini, $model, $stream);
+
+Returns a new hash reference. C<$model> defaults to the C<model> in the request,
+and a true C<$stream> asks for a streamed reply. The Gemini request can also be
+inside a C<request> field.
+
+Converts C<systemInstruction>, the text, function calls, and function responses
+in C<contents>, and function declarations in C<tools>. A plain C<prompt> is used
+if there are no C<contents>. From C<generationConfig> it takes
+C<maxOutputTokens>, C<temperature>, C<topP>, C<stopSequences>, and C<seed>.
+Schema type names become lower case. Everything else, such as images, is
+dropped, and so is text next to a function response.
+
+=head2 openai_to_gemini_response
+
+=for ref
+
+Convert an OpenAI chat or text completion to a Gemini response.
+
+=for usage
+
+    my $gemini = $adapter->openai_to_gemini_response($openai);
+
+Returns a hash reference with one candidate, from the first choice, and
+C<usageMetadata>. C<reasoning_content> becomes a part marked C<thought>, and tool
+calls become C<functionCall> parts without their ids. Arguments that cannot be
+decoded become an empty hash. C<finishReason> is C<MAX_TOKENS> for C<length> and
+C<STOP> for anything else. A response with no choices, such as an error, gives
+one empty text part.
+
+=head2 openai_chunk_to_gemini_chunk
+
+=for ref
+
+Convert one chunk of a streamed OpenAI chat reply to a Gemini chunk.
+
+=for usage
+
+    my $gemini = $adapter->openai_chunk_to_gemini_chunk($chunk);
+
+Works like L</openai_to_gemini_response> on the C<delta> of the first choice.
+C<finishReason> is only set in the chunk that has a C<finish_reason>, and
+C<usageMetadata> only if that chunk also has C<usage>. Each chunk is converted
+alone, so the caller must first join tool calls that are split between chunks.
+
+=head1 COPYRIGHT AND LICENSE
+
+Copyright (c) 2026 by Google LLC. Same terms as Perl itself.
+
 =cut

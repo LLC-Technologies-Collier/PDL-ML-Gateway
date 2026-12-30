@@ -10,7 +10,7 @@ use List::Util qw(min);
 use Scalar::Util qw(looks_like_number);
 use PDL::ML::Gateway::GeminiAdapter;
 
-our $VERSION = '0.016';
+our $VERSION = '0.017';
 
 sub new {
   my ($class, %args) = @_;
